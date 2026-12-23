@@ -1,0 +1,101 @@
+name: Build Android (Atlas)
+
+# Builds the debug Android TV APK of this fork and uploads it as a downloadable
+# artifact. The debug build installs next to the official app (its id ends in
+# .strictdebug), so it never replaces it.
+#
+# Runs on every push to the velours branch, and by hand from the Actions tab.
+# Server settings come from repository secrets; without them the APK still
+# builds, but the app starts without sign-in.
+
+on:
+  push:
+    branches: [velours]
+  workflow_dispatch:
+
+concurrency:
+  group: build-android-velours-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # No P2P engine and no Rust core on CI: neither is needed to judge the UI.
+      NUVIO_APK_LITE: "1"
+      NUVIO_P2P_MOTOR: none
+      NUVIO_RUST_MKVCORE: "0"
+      NUVIO_ANDROID_CACHE: ${{ github.workspace }}/.cache/nuvio-android
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build ffmpeg unzip
+
+      - name: Install Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Restore native dependencies cache
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.NUVIO_ANDROID_CACHE }}
+          key: nuvio-android-${{ hashFiles('tools/android/deps.sh', 'tools/android/ffmpeg-android.sh') }}
+
+      - name: Write local.properties from secrets
+        env:
+          S_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+          S_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          S_TVB: ${{ secrets.TV_LOGIN_WEB_BASE_URL }}
+          S_TMDB: ${{ secrets.TMDB_API_KEY }}
+          S_TRK: ${{ secrets.TRAKT_CLIENT_ID }}
+          S_TRS: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          S_SMK: ${{ secrets.SIMKL_CLIENT_ID }}
+          S_SMA: ${{ secrets.SIMKL_APP_NAME }}
+        run: |
+          umask 077
+          {
+            printf 'NUVIO_SUPABASE_URL=%s\n' "$S_URL"
+            printf 'NUVIO_SUPABASE_ANON_KEY=%s\n' "$S_KEY"
+            printf 'TV_LOGIN_WEB_BASE_URL=%s\n' "$S_TVB"
+            printf 'TMDB_API_KEY=%s\n' "$S_TMDB"
+            printf 'TRAKT_CLIENT_ID=%s\n' "$S_TRK"
+            printf 'TRAKT_CLIENT_SECRET=%s\n' "$S_TRS"
+            printf 'SIMKL_CLIENT_ID=%s\n' "$S_SMK"
+            printf 'SIMKL_APP_NAME=%s\n' "$S_SMA"
+          } > local.properties
+
+      - name: Build native dependencies (curl, libjpeg, libwebp)
+        run: bash tools/android/deps.sh
+
+      - name: Build debug APK
+        run: bash tools/android.sh --debug-only
+
+      - name: Save native dependencies cache
+        if: always() && steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.NUVIO_ANDROID_CACHE }}
+          key: nuvio-android-${{ hashFiles('tools/android/deps.sh', 'tools/android/ffmpeg-android.sh') }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-velours-apk
+          path: build/android/*.apk
+          if-no-files-found: error
